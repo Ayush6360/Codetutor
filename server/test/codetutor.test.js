@@ -10,6 +10,7 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import "dotenv/config";
@@ -580,5 +581,88 @@ describe("AI provider failures", () => {
       !/^AI request failed: Request timed out\.$/.test(data.error),
       `should not be the old generic timeout message: ${data.error}`
     );
+  });
+});
+
+// ── The production scenario: the first model hangs ───────────────────────────
+//
+// Production runs with AI_MODEL=claude-opus-4-8, which hangs against its
+// configured endpoint. The chain must not spend the whole deadline on it and
+// must still reach a model that answers.
+
+describe("provider fallback when the first model hangs", () => {
+  let mock;
+  let mockPort;
+  let server;
+
+  before(async () => {
+    // A mock OpenAI-compatible endpoint: "hang-model" never answers, every
+    // other model answers immediately.
+    mock = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        let model = "";
+        try {
+          model = JSON.parse(body).model || "";
+        } catch {
+          /* ignore */
+        }
+        if (model === "hang-model") return; // never respond — the client times out
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: "ok from " + model }, finish_reason: "stop" }],
+            model,
+          })
+        );
+      });
+    });
+    await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+    mockPort = mock.address().port;
+
+    server = startServer({
+      AI_BASE_URL: `http://127.0.0.1:${mockPort}/v1`,
+      AI_MODEL: "hang-model",
+      AI_TIMEOUT_MS: "4000",
+      AI_DEADLINE_MS: "15000",
+      AI_MAX_RETRIES: "1",
+    });
+    const up = await waitForServer();
+    assert.equal(up, true, "server did not start");
+  });
+
+  after(() => {
+    if (server) server.kill();
+    if (mock) mock.close();
+  });
+
+  test("falls through to a working model instead of timing out", async () => {
+    const started = Date.now();
+    const { status, data } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    const elapsed = Date.now() - started;
+
+    assert.equal(status, 200, `expected success, got ${status}: ${data.error}`);
+    assert.ok(data.explanation.includes("ok from"), data.explanation);
+    // The hanging model must be given up on quickly — one timeout, not two.
+    assert.ok(elapsed < 12000, `took ${elapsed}ms — the hang was retried`);
+  });
+
+  test("a timed-out model is skipped on the next request", async () => {
+    const started = Date.now();
+    const { status } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(status, 200);
+    // The hanging model is on cooldown, so this request goes straight to a
+    // working one.
+    assert.ok(elapsed < 6000, `took ${elapsed}ms — the hang was not skipped`);
   });
 });

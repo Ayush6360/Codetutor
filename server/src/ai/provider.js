@@ -328,9 +328,10 @@ export async function chat(
   const available = chain.filter((m) => !isCoolingDown(m));
   const models = available.length ? available : (clearCooldowns(), chain);
 
-  for (const model of models) {
+  for (const [modelIndex, model] of models.entries()) {
     let attempt = 0;
     let budget = tokenBudget;
+    const modelsLeft = models.length - modelIndex;
 
     while (attempt <= maxRetries) {
       const remaining = deadline - Date.now();
@@ -339,8 +340,13 @@ export async function chat(
         break;
       }
 
-      // Never let a single attempt outlive the overall deadline.
-      const timeout = Math.max(1_000, Math.min(perAttempt, remaining));
+      // Never let a single attempt outlive the overall deadline. When other
+      // models are still to be tried, cap the attempt further so one hung
+      // model cannot consume the whole budget.
+      let timeout = Math.max(1_000, Math.min(perAttempt, remaining));
+      if (modelsLeft > 1) {
+        timeout = Math.max(2_000, Math.min(timeout, Math.floor(remaining * 0.7)));
+      }
       const client = makeClient(timeout);
 
       try {
@@ -400,7 +406,9 @@ export async function chat(
 
         // Remember why this model failed so the next request can skip it.
         if (status === 404) cooldownModel(model, "not-found");
-        else if (status === 429 || status === 503 || status === 500 || status === 502 || status === 504) {
+        else if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+          cooldownModel(model, "transient");
+        } else if (isTimeoutError(err)) {
           cooldownModel(model, "transient");
         }
 
@@ -408,6 +416,16 @@ export async function chat(
           // Non-retryable (auth failure, malformed request, user abort…):
           // surface immediately.
           throw err;
+        }
+
+        // A timeout has already cost a full attempt's worth of the budget,
+        // and a model that is hanging is unlikely to answer on a second
+        // try. Move straight on to the next model instead.
+        if (isTimeoutError(err)) {
+          console.warn(
+            `[ai] model "${model}" timed out, trying next…`
+          );
+          break; // → next model
         }
 
         // Transient failure: retry the same model a couple of times, then
