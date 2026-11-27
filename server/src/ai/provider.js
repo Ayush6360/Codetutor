@@ -171,22 +171,33 @@ export function isRetryable(err) {
 // A provider-level problem we must surface with an actionable message.
 export function describeError(err) {
   if (isAuthError(err)) {
-    return "The AI provider rejected the API key (401/403). Check the AI_API_KEY environment variable.";
+    return `The AI provider rejected the API key (401/403) at ${providerHost()}. Check the AI_API_KEY environment variable.`;
   }
   const status = errStatus(err);
   if (status === 429) {
-    return "The AI provider is rate limiting requests (429). Wait a moment and try again.";
+    return `The AI provider is rate limiting requests (429) at ${providerHost()}. Wait a moment and try again.`;
   }
   if (isTimeoutError(err)) {
-    return "The AI provider did not respond in time. The request was cancelled — try again with a smaller file.";
+    return `The AI provider at ${providerHost()} did not respond in time. The request was cancelled — try again, or check that AI_BASE_URL points at a reachable endpoint.`;
   }
   if (isNetworkError(err)) {
-    return "Could not reach the AI provider (network error). Check the server's outbound connectivity.";
+    return `Could not reach the AI provider at ${providerHost()} (network error). Check the server's outbound connectivity and AI_BASE_URL.`;
   }
   if (status === 404) {
-    return "The configured AI model was not found (404). Check the AI_MODELS environment variable.";
+    return `The configured AI model was not found (404) at ${providerHost()}. Check the AI_MODELS environment variable.`;
   }
   return null;
+}
+
+// The host of the configured provider — safe to show (no credentials), and
+// essential when a misconfigured AI_BASE_URL is the cause of a failure.
+export function providerHost() {
+  const base = process.env.AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai";
+  try {
+    return new URL(base).host;
+  } catch {
+    return "(invalid AI_BASE_URL)";
+  }
 }
 
 function makeClient(timeoutMs) {

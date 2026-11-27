@@ -5,7 +5,7 @@ import rateLimit from "express-rate-limit";
 import githubRouter from "./routes/github.js";
 import aiRouter from "./routes/ai.js";
 import debugRouter from "./routes/debug.js";
-import { getAvailableModels } from "./ai/provider.js";
+import { getAvailableModels, providerHost } from "./ai/provider.js";
 
 const app = express();
 const PORT = process.env.PORT || 8787;
@@ -53,5 +53,8 @@ app.listen(PORT, () => {
   const chain = getAvailableModels();
   console.log(`✅ CodeTutor server running at http://localhost:${PORT}`);
   console.log(`   Models (in order): ${chain.join(" → ")}`);
-  console.log(`   Base URL: ${process.env.AI_BASE_URL || "(default OpenAI)"}`);
+  console.log(`   AI endpoint: ${providerHost()}`);
+  if (!process.env.AI_API_KEY) {
+    console.warn("   ⚠️  AI_API_KEY is not set — AI requests will fail.");
+  }
 });

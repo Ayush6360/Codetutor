@@ -1,14 +1,25 @@
 import { Router } from "express";
-import { chat, getAvailableModels, describeError } from "../ai/provider.js";
+import {
+  chat,
+  getAvailableModels,
+  getModelCooldowns,
+  describeError,
+  providerHost,
+} from "../ai/provider.js";
 import { saveAnalysis, saveQuizResult } from "../db/database.js";
 import { trimForPrompt, withLineNumbers } from "../utils/code.js";
 
 const router = Router();
 
 // ── GET /api/ai/models ───────────────────────────────────────────────────────
-// Lists the configured model chain so the client can show it.
+// Lists the configured model chain so the client can show it, together with
+// the provider host (never the key) and any models currently on cooldown.
 router.get("/models", (_req, res) => {
-  res.json({ models: getAvailableModels() });
+  res.json({
+    models: getAvailableModels(),
+    provider: providerHost(),
+    cooldowns: getModelCooldowns(),
+  });
 });
 
 // Turn a provider failure into a response the user can actually act on.
