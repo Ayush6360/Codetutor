@@ -666,3 +666,59 @@ describe("provider fallback when the first model hangs", () => {
     assert.ok(elapsed < 6000, `took ${elapsed}ms — the hang was not skipped`);
   });
 });
+
+// ── The provider is entirely down ────────────────────────────────────────────
+
+describe("provider entirely down", () => {
+  let mock;
+  let server;
+
+  before(async () => {
+    // Every model hangs — the whole provider is unresponsive.
+    mock = createServer(() => {
+      /* never respond */
+    });
+    await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+    const port = mock.address().port;
+
+    server = startServer({
+      AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      AI_TIMEOUT_MS: "1000",
+      AI_DEADLINE_MS: "6000",
+    });
+    const up = await waitForServer();
+    assert.equal(up, true, "server did not start");
+  });
+
+  after(() => {
+    if (server) server.kill();
+    if (mock) mock.close();
+  });
+
+  test("the first request fails with a clear, named error", async () => {
+    const { status, data } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    assert.ok(status >= 400, `expected an error, got ${status}`);
+    assert.ok(data.error.length > 0);
+    assert.ok(
+      !/^AI request failed: Request timed out\.$/.test(data.error),
+      `should not be the old generic message: ${data.error}`
+    );
+  });
+
+  test("the next request fails fast instead of burning the whole budget", async () => {
+    const started = Date.now();
+    const { status } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    const elapsed = Date.now() - started;
+    assert.ok(status >= 400, `expected an error, got ${status}`);
+    // Every model is on cooldown, so the provider is only probed briefly.
+    assert.ok(elapsed < 4000, `took ${elapsed}ms — the full budget was spent`);
+  });
+});

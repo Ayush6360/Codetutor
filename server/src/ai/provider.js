@@ -31,6 +31,8 @@ const DEFAULT_MAX_TOKENS = 4096;
 // Backoff between attempts on the same model.
 const RETRY_BASE_DELAY_MS = 400;
 const RETRY_MAX_DELAY_MS = 2_000;
+// How long to probe a provider that is already known to be failing.
+const PROBE_TIMEOUT_MS = 5_000;
 
 function envInt(name, fallback, { allowZero = false } = {}) {
   const raw = process.env[name];
@@ -335,9 +337,13 @@ export async function chat(
   let lastError;
   let deadlineHit = false;
 
-  // Skip models that recently failed — but never end up with nothing to try.
+  // Skip models that recently failed. If every model is on cooldown the
+  // provider is clearly in a bad state, so probe just one of them briefly
+  // instead of walking the whole chain and burning the whole deadline.
   const available = chain.filter((m) => !isCoolingDown(m));
-  const models = available.length ? available : (clearCooldowns(), chain);
+  const probeOnly = available.length === 0;
+  const models = probeOnly ? chain.slice(0, 1) : available;
+  if (probeOnly) clearCooldowns();
 
   for (const [modelIndex, model] of models.entries()) {
     let attempt = 0;
@@ -357,6 +363,11 @@ export async function chat(
       let timeout = Math.max(1_000, Math.min(perAttempt, remaining));
       if (modelsLeft > 1) {
         timeout = Math.max(2_000, Math.min(timeout, Math.floor(remaining * 0.7)));
+      }
+      // Probe mode: the provider is already known to be in a bad state, so
+      // check it quickly rather than spending the whole budget on it.
+      if (probeOnly) {
+        timeout = Math.max(1_000, Math.min(timeout, PROBE_TIMEOUT_MS));
       }
       const client = makeClient(timeout);
 
@@ -473,11 +484,15 @@ export async function chat(
     : "";
   const friendly = describeError(lastError);
   const err = new Error(
-    deadlineHit
+    probeOnly
+      ? `The AI provider at ${providerHost()} is not responding right now — it failed on every model just before this request, so it was only probed briefly. Tried: ${summary}.${skippedNote} Last error: ${
+          lastError?.message || "unknown"
+        }`
+      : deadlineHit
       ? `The AI request exceeded the ${Math.round(
           envInt("AI_DEADLINE_MS", DEFAULT_DEADLINE_MS) / 1000
-        )}s time budget. Tried: ${summary}.${skippedNote}`
-      : `All AI models failed. Tried: ${summary}.${skippedNote} Last error: ${
+        )}s time budget at ${providerHost()}. Tried: ${summary}.${skippedNote}`
+      : `All AI models failed at ${providerHost()}. Tried: ${summary}.${skippedNote} Last error: ${
           lastError?.message || "unknown"
         }`
   );
