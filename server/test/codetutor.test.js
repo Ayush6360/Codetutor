@@ -128,6 +128,16 @@ describe("provider: error classification (the timeout regression)", () => {
     );
   });
 
+  test("a 404 (model not found) IS retryable — it means try the next model", () => {
+    // Production had AI_MODEL=claude-opus-4-8, which the Gemini endpoint
+    // answers with 404. The chain must move on rather than fail.
+    assert.equal(isRetryable(Object.assign(new Error("x"), { status: 404 })), true);
+    assert.equal(
+      isRetryable(new Error("models/claude-opus-4-8 is not found for API version")),
+      true
+    );
+  });
+
   test("malformed JSON is retryable", () => {
     const err = Object.assign(new Error("bad json"), { __malformed: true });
     assert.equal(isRetryable(err), true);

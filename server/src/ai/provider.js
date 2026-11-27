@@ -143,8 +143,9 @@ export function isRetryable(err) {
   if (isAuthError(err)) return false;
 
   const status = errStatus(err);
-  // 408 timeout, 429 rate limited, 500/502/503/504 server-side problems.
-  if ([408, 429, 500, 502, 503, 504].includes(status)) return true;
+  // 404 model not found / retired, 408 timeout, 429 rate limited,
+  // 5xx server-side problems — all worth trying the next model for.
+  if ([404, 408, 429, 500, 502, 503, 504].includes(status)) return true;
 
   if (isTimeoutError(err)) return true;
   if (isNetworkError(err)) return true;
@@ -199,6 +200,50 @@ function makeClient(timeoutMs) {
     // backoff) silently triples the wall-clock time of a failing request.
     maxRetries: 0,
   });
+}
+
+// ── Model cooldown ──────────────────────────────────────────────────────────
+// A model that just failed is very likely to fail again: a 404 means the
+// model does not exist for this endpoint, and a 429/503 means the provider
+// is busy. Remembering that for a while stops a warm server from re-probing
+// a known-bad model on every request, which is what makes the first request
+// of a cold instance so slow.
+//
+// The cache lives in the process only — it never survives a restart, and a
+// stale entry can only ever cost one skipped attempt.
+const COOLDOWN_NOT_FOUND_MS = 60 * 60 * 1000; // an hour
+const COOLDOWN_TRANSIENT_MS = 60 * 1000; // a minute
+const modelCooldown = new Map(); // model -> { until, reason }
+
+function cooldownModel(model, reason) {
+  const ms =
+    reason === "not-found" ? COOLDOWN_NOT_FOUND_MS : COOLDOWN_TRANSIENT_MS;
+  modelCooldown.set(model, { until: Date.now() + ms, reason });
+}
+
+function isCoolingDown(model) {
+  const entry = modelCooldown.get(model);
+  if (!entry) return false;
+  if (Date.now() >= entry.until) {
+    modelCooldown.delete(model);
+    return false;
+  }
+  return true;
+}
+
+// Forget everything we know about a model — used when a request would
+// otherwise have nothing left to try.
+function clearCooldowns() {
+  modelCooldown.clear();
+}
+
+// Exposed for diagnostics and tests.
+export function getModelCooldowns() {
+  return [...modelCooldown.entries()].map(([model, e]) => ({
+    model,
+    reason: e.reason,
+    until: e.until,
+  }));
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -279,7 +324,11 @@ export async function chat(
   let lastError;
   let deadlineHit = false;
 
-  for (const model of chain) {
+  // Skip models that recently failed — but never end up with nothing to try.
+  const available = chain.filter((m) => !isCoolingDown(m));
+  const models = available.length ? available : (clearCooldowns(), chain);
+
+  for (const model of models) {
     let attempt = 0;
     let budget = tokenBudget;
 
@@ -349,6 +398,12 @@ export async function chat(
           message: err?.message || String(err),
         });
 
+        // Remember why this model failed so the next request can skip it.
+        if (status === 404) cooldownModel(model, "not-found");
+        else if (status === 429 || status === 503 || status === 500 || status === 502 || status === 504) {
+          cooldownModel(model, "transient");
+        }
+
         if (!isRetryable(err)) {
           // Non-retryable (auth failure, malformed request, user abort…):
           // surface immediately.
@@ -383,13 +438,19 @@ export async function chat(
   // Every model failed. Throw a single, helpful error that lists what was
   // tried and why.
   const summary = attempts.map((a) => `${a.model} (${a.status})`).join(", ");
+  const skipped = chain.filter((m) => !models.includes(m));
+  const skippedNote = skipped.length
+    ? ` Skipped (recently failed): ${skipped.join(", ")}.`
+    : "";
   const friendly = describeError(lastError);
   const err = new Error(
     deadlineHit
       ? `The AI request exceeded the ${Math.round(
           envInt("AI_DEADLINE_MS", DEFAULT_DEADLINE_MS) / 1000
-        )}s time budget. Tried: ${summary}.`
-      : `All AI models failed. Tried: ${summary}. Last error: ${lastError?.message || "unknown"}`
+        )}s time budget. Tried: ${summary}.${skippedNote}`
+      : `All AI models failed. Tried: ${summary}.${skippedNote} Last error: ${
+          lastError?.message || "unknown"
+        }`
   );
   err.attempts = attempts;
   err.lastError = lastError;
