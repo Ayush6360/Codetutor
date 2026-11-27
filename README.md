@@ -5,8 +5,9 @@
 CodeTutor is an AI-powered web app that helps students genuinely understand code — not just copy-paste it. Paste any public GitHub repository URL, pick a file, and instantly get:
 
 - 📖 **Line-by-line explanations** in plain English
-- 📝 **Study notes** formatted for revision  
+- 📝 **Study notes** formatted for revision
 - 🧪 **Interactive quizzes** that test real understanding, with scored results and per-question feedback
+- 🐛 **AI debugging** that finds the root cause of an error and hands you the fix
 
 ---
 
@@ -17,6 +18,7 @@ CodeTutor is an AI-powered web app that helps students genuinely understand code
 - 📋 Auto-generated Markdown study notes
 - 🎯 5-question multiple choice quiz per file
 - 💾 Quiz scores saved locally with SQLite
+- 🐛 AI debugger: root cause, error location, suggested fix, diff, one-click apply
 - ⚡ Fast, clean single-page UI
 
 ## 🛠 Tech Stack
@@ -28,32 +30,81 @@ CodeTutor is an AI-powered web app that helps students genuinely understand code
 | Database | SQLite (sql.js) |
 | AI | Gemini (via OpenAI-compatible endpoint) with automatic model fallback |
 
+## 🐛 The Debugger
+
+Open the **Debug** tab on any selected file and you get:
+
+1. **Error input** — paste a stack trace, compiler error, runtime error, or a
+   description of unexpected behaviour. There is also a *"Find bugs without an
+   error message"* mode that asks the AI to inspect the file on its own.
+2. **Structured analysis** — error summary, root cause, error location (file,
+   line and enclosing function), suggested solution, why the fix works, and how
+   to prevent the same class of error in future.
+3. **Related-file context** — the debugger resolves the selected file's own
+   relative imports and pulls a few of them into the prompt, so an error that
+   actually lives in `services/api.js` is diagnosed in `services/api.js`. Only
+   the handful of files that matter is sent — never the whole repository.
+4. **Show Fix** — a line-level diff (green additions, red removals) between the
+   original file and the corrected one.
+5. **Apply Fix** — writes the corrected code into the CodeTutor workspace.
+   **The GitHub repository is never modified.** Changes stay local to the
+   session; you can **Revert** them at any time or **Download** the patched
+   file.
+
+The AI never executes repository code — files are analysed, not run.
+
 ## 🛟 Model fallback
 
-The server uses a fallback chain of free Gemini models — if one is rate-limited, down, or retired, the next one is tried automatically (with a hard 45s per-model timeout). Defaults:
+The server walks a chain of free Gemini models. The first one that answers
+wins; if a model returns a *transient* failure (rate limit, high demand,
+network blip, timeout) the next one is tried automatically, with exponential
+backoff between attempts. Defaults:
 
-1. `gemini-3.8-flash`
-2. `gemini-flash-latest`
+1. `gemini-3.5-flash-lite`
+2. `gemini-flash-lite-latest`
 3. `gemini-3.5-flash`
-4. `gemini-3.5-flash-lite`
-5. `gemini-flash-lite-latest`
+4. `gemini-flash-latest`
+5. `gemini-3.8-flash`
 
-Override via the `AI_MODELS` env var (comma-separated). Single `AI_MODEL` is also supported for back-compat and is prepended to the chain. Each response includes the name of the model that actually answered.
+Override via the `AI_MODELS` env var (comma-separated). Single `AI_MODEL` is
+also supported for back-compat and is prepended to the chain. Each response
+includes the name of the model that actually answered.
+
+## ⏱ Timeouts
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AI_TIMEOUT_MS` | `25000` | Budget for **one** call to **one** model |
+| `AI_DEADLINE_MS` | `50000` | Budget for the **whole** request (all models + retries) |
+| `AI_MAX_RETRIES` | `1` | Extra attempts per model, for transient failures only |
+| `AI_MAX_TOKENS` | `4096` | Output token budget per request |
+
+The two budgets are separate on purpose: `AI_TIMEOUT_MS` stops one slow model
+from consuming the request, and `AI_DEADLINE_MS` keeps the total inside the
+serverless function cap. A request that exhausts the deadline returns a clear
+message naming the models that were tried — never a bare "Request timed out".
 
 ## 🚀 Deploy to Vercel
 
-The repo ships with `vercel.json` and is configured for a single Vercel project. Before you deploy, set these env vars in **Project Settings → Environment Variables**:
+The repo ships with `vercel.json` and is configured for a single Vercel project
+that serves both the static client and the Express API. Before you deploy, set
+these env vars in **Project Settings → Environment Variables**:
 
 | Name | Value |
 |---|---|
 | `AI_API_KEY` | Your Google Gemini API key |
 | `AI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` |
-| `AI_MODEL` (optional) | `gemini-3.8-flash` |
+| `AI_MODEL` (optional) | `gemini-3.5-flash-lite` |
 | `AI_MODELS` (optional) | Comma-separated override of the fallback chain |
-| `AI_TIMEOUT_MS` (optional) | `20000` (Vercel Hobby users: `8000`) |
+| `AI_TIMEOUT_MS` (optional) | `25000` |
+| `AI_DEADLINE_MS` (optional) | `50000` |
+| `AI_MAX_RETRIES` (optional) | `1` |
+| `AI_RATE_LIMIT_MAX` (optional) | `20` |
 | `GITHUB_TOKEN` (optional) | Personal access token to raise GitHub rate limits |
 
-**Important:** Vercel serverless functions cap at 60s on Pro and 10s on Hobby. If you're on Hobby, set `AI_TIMEOUT_MS=8000` so a single model attempt can't blow the budget. Each failed model takes the full timeout before falling through, so a long chain on Hobby will hit the function cap.
+**Important:** Vercel serverless functions cap at 60s on Pro and 10s on Hobby.
+If you're on Hobby, set `AI_TIMEOUT_MS=4000` and `AI_DEADLINE_MS=9000` so a
+single model attempt can't blow the budget.
 
 ## 🧪 Run locally
 
@@ -75,9 +126,22 @@ npm run dev
 
 Then open `http://localhost:5173`. The Vite dev server proxies `/api/*` to the Express backend on port 8787.
 
+## 🧪 Tests
+
+```bash
+cd server
+npm test
+```
+
+The suite covers the provider's error classification (including the timeout
+regression), prompt trimming, import resolution, the diff utility, the GitHub
+routes, and the debug endpoint — including provider-failure handling. Tests
+that need the AI provider are skipped automatically when `AI_API_KEY` is not
+set.
+
 ## 🚀 Live Demo
 
-Coming soon.
+https://codetutor-jet.vercel.app/
 
 ## 📄 License
 

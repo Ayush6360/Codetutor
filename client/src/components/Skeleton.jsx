@@ -115,3 +115,60 @@ export function SkeletonQuiz() {
     </div>
   );
 }
+
+export function SkeletonDebug() {
+  return (
+    <div className="debug-view" aria-label="Analyzing code…">
+      <div className="debug-view__results">
+        {/* Analysis header */}
+        <div style={{ display: "flex", gap: "8px", marginBottom: "24px" }}>
+          <SkeletonLine width="110px" height="22px" />
+          <SkeletonLine width="140px" height="22px" />
+        </div>
+
+        {/* Error summary */}
+        <div style={{ marginBottom: "22px" }}>
+          <SkeletonLine width="18%" height="13px" style={{ marginBottom: "10px" }} />
+          <SkeletonLine width="100%" style={{ marginBottom: "6px" }} />
+          <SkeletonLine width="88%" style={{ marginBottom: "6px" }} />
+          <SkeletonLine width="62%" />
+        </div>
+
+        {/* Root cause */}
+        <div style={{ marginBottom: "22px" }}>
+          <SkeletonLine width="15%" height="13px" style={{ marginBottom: "10px" }} />
+          <SkeletonLine width="100%" style={{ marginBottom: "6px" }} />
+          <SkeletonLine width="94%" style={{ marginBottom: "6px" }} />
+          <SkeletonLine width="71%" />
+        </div>
+
+        {/* Location */}
+        <div style={{ marginBottom: "22px" }}>
+          <SkeletonLine width="17%" height="13px" style={{ marginBottom: "10px" }} />
+          <SkeletonLine width="80%" />
+        </div>
+
+        {/* Suggested solution */}
+        <div style={{ marginBottom: "22px" }}>
+          <SkeletonLine width="21%" height="13px" style={{ marginBottom: "10px" }} />
+          <SkeletonLine width="100%" style={{ marginBottom: "6px" }} />
+          <SkeletonLine width="90%" style={{ marginBottom: "6px" }} />
+          <SkeletonLine width="55%" />
+        </div>
+
+        {/* Diff preview */}
+        <div style={{ marginBottom: "22px" }}>
+          <SkeletonLine width="16%" height="13px" style={{ marginBottom: "10px" }} />
+          {[100, 92, 96, 40, 100, 88].map((w, i) => (
+            <SkeletonLine
+              key={i}
+              width={`${w}%`}
+              height="12px"
+              style={{ marginBottom: "6px" }}
+            />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
