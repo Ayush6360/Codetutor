@@ -4,6 +4,7 @@ import cors from "cors";
 import rateLimit from "express-rate-limit";
 import githubRouter from "./routes/github.js";
 import aiRouter from "./routes/ai.js";
+import debugRouter from "./routes/debug.js";
 import { getAvailableModels } from "./ai/provider.js";
 
 const app = express();
@@ -19,10 +20,11 @@ app.use(cors({
 // Body parsing with a 1 MB limit
 app.use(express.json({ limit: "1mb" }));
 
-// Rate limiting on AI routes — 20 requests per minute per IP
+// Rate limiting on AI routes — 20 requests per minute per IP by default.
+// Raise with AI_RATE_LIMIT_MAX when a higher volume is expected.
 const aiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 20,
+  max: Number(process.env.AI_RATE_LIMIT_MAX) || 20,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many AI requests. Please wait a moment and try again." },
@@ -34,6 +36,7 @@ app.get("/api/health", (_req, res) => res.json({ ok: true }));
 
 app.use("/api/github", githubRouter);
 app.use("/api/ai", aiLimiter, aiRouter);
+app.use("/api/ai", aiLimiter, debugRouter);
 
 // 404 handler
 app.use((_req, res) => res.status(404).json({ error: "Endpoint not found." }));

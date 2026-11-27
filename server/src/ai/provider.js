@@ -1,27 +1,53 @@
 import OpenAI from "openai";
 
 // ── Configuration ────────────────────────────────────────────────────────────
-// We try a list of free Gemini models in order. The first one that succeeds
-// wins. If a model returns a retryable failure (rate limit, model unavailable,
-// network timeout, etc.) we move on to the next one automatically.
+// We try a list of models in order. The first one that answers wins. If a
+// model fails with a *transient* error (rate limit, high demand, network
+// blip, timeout…) we move on to the next one automatically instead of
+// failing the whole request.
 //
-// You can override the order with the AI_MODELS env var (comma-separated).
-// Leave AI_MODELS unset to use the defaults below — the safest, most-available
-// free Gemini models at the time of writing.
+// The chain is walked top-down, so the fastest and most available models are
+// listed first — that keeps the common case down to a single request.
+//
+// Override the order with the AI_MODELS env var (comma-separated).
+// Leave AI_MODELS unset to use the defaults below.
 const DEFAULT_MODELS = [
-  "gemini-3.8-flash",         // Newest free flash (most capable)
-  "gemini-flash-latest",      // Alias that always resolves to current flash
-  "gemini-3.5-flash",         // Stable current gen
-  "gemini-3.5-flash-lite",    // Cheaper / higher quota
-  "gemini-flash-lite-latest", // Alias to current lite
+  "gemini-3.5-flash-lite",     // fastest + highest availability
+  "gemini-flash-lite-latest",  // alias of the current lite model
+  "gemini-3.5-flash",          // more capable, slower to answer
+  "gemini-flash-latest",       // alias of the current flash model
+  "gemini-3.8-flash",          // newest flash
 ];
 
-function getModelChain() {
+// A single attempt against a single model.
+const DEFAULT_TIMEOUT_MS = 25_000;
+// Total budget for the whole chain — keeps us inside the serverless
+// function cap instead of letting the request hang until the platform kills it.
+const DEFAULT_DEADLINE_MS = 50_000;
+// Extra attempts per model, for transient failures only.
+const DEFAULT_MAX_RETRIES = 1;
+// Output token budget per request.
+const DEFAULT_MAX_TOKENS = 4096;
+// Backoff between attempts on the same model.
+const RETRY_BASE_DELAY_MS = 400;
+const RETRY_MAX_DELAY_MS = 2_000;
+
+function envInt(name, fallback, { allowZero = false } = {}) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === "") return fallback;
+  const n = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(n)) return fallback;
+  if (n === 0 && !allowZero) return fallback;
+  return n > 0 ? n : fallback;
+}
+
+export function getModelChain() {
   const seen = new Set();
   const out = [];
 
-  // Prepend AI_MODEL for back-compat, then append the (overrideable) AI_MODELS
-  // list, then the built-in defaults. Preserve order; de-dupe by exact name.
+  // Prepend AI_MODEL for back-compat, then append the (overrideable)
+  // AI_MODELS list, then the built-in defaults. Preserve order; de-dupe by
+  // exact name.
   const raw = [];
   if (process.env.AI_MODEL && process.env.AI_MODEL.trim()) {
     raw.push(process.env.AI_MODEL.trim());
@@ -42,51 +68,199 @@ function getModelChain() {
   return out;
 }
 
-// Errors that should trigger a fallback to the next model in the chain.
-function isRetryable(err) {
-  const status = err?.status ?? err?.statusCode ?? err?.response?.status;
-  if (status === 404) return true;   // model not found / retired
-  if (status === 429) return true;   // rate-limited / quota
-  if (status === 503) return true;   // service unavailable
-  if (status === 500) return true;   // server error
-  if (status === 408) return true;   // request timeout
+// ── Error classification ─────────────────────────────────────────────────────
+// IMPORTANT: the OpenAI SDK raises APIConnectionTimeoutError with the message
+// "Request timed out." — the literal word "timeout" does NOT appear in that
+// string, so a naive `message.includes("timeout")` test misses it and the
+// fallback chain is abandoned on the very first slow model. We therefore
+// classify by error *type* first and only fall back to message matching.
 
-  const msg = String(err?.message || err || "").toLowerCase();
+function errStatus(err) {
+  return err?.status ?? err?.statusCode ?? err?.response?.status ?? null;
+}
+
+function errMessage(err) {
+  return String(err?.message || err || "").toLowerCase();
+}
+
+function isTimeoutError(err) {
   if (
-    msg.includes("timeout") ||
-    msg.includes("etimedout") ||
-    msg.includes("econnreset") ||
-    msg.includes("econnaborted") ||
-    msg.includes("socket hang up") ||
-    msg.includes("resource_exhausted") ||
-    msg.includes("unavailable") ||
-    msg.includes("overloaded") ||
-    msg.includes("model not found") ||
-    msg.includes("is not found") ||
-    msg.includes("no longer available")
+    typeof OpenAI.APIConnectionTimeoutError === "function" &&
+    err instanceof OpenAI.APIConnectionTimeoutError
   ) {
     return true;
   }
-  return false;
+  const name = err?.name || "";
+  if (
+    name === "APIConnectionTimeoutError" ||
+    name === "TimeoutError" ||
+    name === "AbortError"
+  ) {
+    return true;
+  }
+  const code = err?.code;
+  if (
+    ["ETIMEDOUT", "ESOCKETTIMEDOUT", "ECONNABORTED", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(code)
+  ) {
+    return true;
+  }
+  // "Request timed out." / "timed out" / "timeout" / an aborted request.
+  return /timed\s*out|timedout|timeout|abort/.test(errMessage(err));
 }
 
-function makeClient() {
-  const timeoutMs = Number(process.env.AI_TIMEOUT_MS) || 20_000;
+function isNetworkError(err) {
+  if (typeof OpenAI.APIConnectionError === "function" && err instanceof OpenAI.APIConnectionError) {
+    return true;
+  }
+  const code = err?.code;
+  if (
+    ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH"].includes(code)
+  ) {
+    return true;
+  }
+  return /econnreset|econnrefused|enotfound|eai_again|socket hang up|network error|fetch failed/.test(errMessage(err));
+}
+
+function isAuthError(err) {
+  const status = errStatus(err);
+  if (status === 401 || status === 403) return true;
+  const name = err?.name || "";
+  if (name === "AuthenticationError" || name === "PermissionDeniedError") return true;
+  return /invalid api key|incorrect api key|api key not valid|permission denied|unauthorized|forbidden/.test(errMessage(err));
+}
+
+// A deliberate abort by the caller must never be retried.
+function isUserAbort(err) {
+  return (
+    (typeof OpenAI.APIUserAbortError === "function" && err instanceof OpenAI.APIUserAbortError) ||
+    err?.name === "APIUserAbortError"
+  );
+}
+
+// Errors that should trigger a fallback to the next model in the chain.
+export function isRetryable(err) {
+  if (isUserAbort(err)) return false;
+  if (isAuthError(err)) return false;
+
+  const status = errStatus(err);
+  // 408 timeout, 429 rate limited, 500/502/503/504 server-side problems.
+  if ([408, 429, 500, 502, 503, 504].includes(status)) return true;
+
+  if (isTimeoutError(err)) return true;
+  if (isNetworkError(err)) return true;
+
+  const msg = errMessage(err);
+  if (err?.__malformed) return true; // truncated/invalid JSON — try again
+  return (
+    msg.includes("resource_exhausted") ||
+    msg.includes("unavailable") ||
+    msg.includes("overloaded") ||
+    msg.includes("high demand") ||
+    msg.includes("model not found") ||
+    msg.includes("is not found") ||
+    msg.includes("no longer available") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    msg.includes("capacity") ||
+    msg.includes("try again later") ||
+    msg.includes("empty response")
+  );
+}
+
+// A provider-level problem we must surface with an actionable message.
+export function describeError(err) {
+  if (isAuthError(err)) {
+    return "The AI provider rejected the API key (401/403). Check the AI_API_KEY environment variable.";
+  }
+  const status = errStatus(err);
+  if (status === 429) {
+    return "The AI provider is rate limiting requests (429). Wait a moment and try again.";
+  }
+  if (isTimeoutError(err)) {
+    return "The AI provider did not respond in time. The request was cancelled — try again with a smaller file.";
+  }
+  if (isNetworkError(err)) {
+    return "Could not reach the AI provider (network error). Check the server's outbound connectivity.";
+  }
+  if (status === 404) {
+    return "The configured AI model was not found (404). Check the AI_MODELS environment variable.";
+  }
+  return null;
+}
+
+function makeClient(timeoutMs) {
   return new OpenAI({
     apiKey: process.env.AI_API_KEY,
     baseURL:
       process.env.AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai",
-    timeout: timeoutMs, // hard cap so a hung model doesn't lock the request
+    timeout: timeoutMs,
+    // We run our own retry/backoff so that every attempt stays inside the
+    // overall deadline. The SDK's default (2 extra retries, exponential
+    // backoff) silently triples the wall-clock time of a failing request.
+    maxRetries: 0,
   });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ── JSON parsing ─────────────────────────────────────────────────────────────
+// Models wrap JSON in markdown fences, add prose around it, or emit trailing
+// commas. Pull out the first balanced JSON object instead of giving up.
+export function parseJsonLoose(text) {
+  let t = String(text ?? "").trim();
+
+  // Strip a leading ```json fence and a trailing ``` fence.
+  t = t.replace(/^```(?:json|JSON)?\s*/i, "").replace(/```\s*$/i, "").trim();
+
+  try {
+    return JSON.parse(t);
+  } catch {
+    /* fall through to brace scanning */
+  }
+
+  const start = t.indexOf("{");
+  if (start !== -1) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < t.length; i++) {
+      const c = t[i];
+      if (escaped) { escaped = false; continue; }
+      if (c === "\\") { escaped = true; continue; }
+      if (c === '"') { inString = !inString; continue; }
+      if (inString) continue;
+      if (c === "{") depth++;
+      else if (c === "}") {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(t.slice(start, i + 1));
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const err = new Error("The AI model did not return valid JSON.");
+  err.__malformed = true;
+  throw err;
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
 // `chat()` tries each model in the chain until one succeeds.
-// Returns { text, model } on success, where `model` is the name of the model
+// Returns { data, model } on success, where `model` is the name of the model
 // that actually answered.
-export async function chat(messages, { json = false } = {}) {
+export async function chat(
+  messages,
+  { json = false, maxTokens, temperature } = {}
+) {
   const chain = getModelChain();
-  const client = makeClient();
+  const deadline = Date.now() + envInt("AI_DEADLINE_MS", DEFAULT_DEADLINE_MS);
+  const perAttempt = envInt("AI_TIMEOUT_MS", DEFAULT_TIMEOUT_MS);
+  const maxRetries = envInt("AI_MAX_RETRIES", DEFAULT_MAX_RETRIES, { allowZero: true });
+  const tokenBudget = maxTokens || envInt("AI_MAX_TOKENS", DEFAULT_MAX_TOKENS);
 
   if (json) {
     const last = messages[messages.length - 1];
@@ -103,56 +277,123 @@ export async function chat(messages, { json = false } = {}) {
 
   const attempts = [];
   let lastError;
+  let deadlineHit = false;
 
   for (const model of chain) {
-    try {
-      const completion = await client.chat.completions.create({
-        model,
-        max_tokens: 8192,
-        messages,
-      });
+    let attempt = 0;
+    let budget = tokenBudget;
 
-      const text = completion.choices?.[0]?.message?.content;
-      if (!text) {
-        throw new Error("Empty response from model.");
+    while (attempt <= maxRetries) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        deadlineHit = true;
+        break;
       }
 
-      if (json) {
-        const clean = text
-          .replace(/^```json\s*/i, "")
-          .replace(/^```\s*/i, "")
-          .replace(/```\s*$/i, "")
-          .trim();
-        return { data: JSON.parse(clean), model };
-      }
-      return { data: text, model };
-    } catch (err) {
-      lastError = err;
-      const status = err?.status ?? err?.statusCode ?? err?.response?.status;
-      attempts.push({ model, status: status || "—", message: err?.message || String(err) });
+      // Never let a single attempt outlive the overall deadline.
+      const timeout = Math.max(1_000, Math.min(perAttempt, remaining));
+      const client = makeClient(timeout);
 
-      if (isRetryable(err)) {
-        // Try the next model in the chain.
+      try {
+        const completion = await client.chat.completions.create({
+          model,
+          max_tokens: budget,
+          messages,
+          ...(typeof temperature === "number" ? { temperature } : {}),
+        });
+
+        const choice = completion.choices?.[0];
+        const text = choice?.message?.content;
+
+        if (!text || !String(text).trim()) {
+          // The model used up its whole token budget without emitting any
+          // content. Give it one bigger budget, then move on.
+          if (choice?.finish_reason === "length" && attempt < maxRetries) {
+            budget = Math.min(budget * 2, 32_768);
+            attempt++;
+            attempts.push({ model, status: "empty", message: "empty response (token budget exhausted)" });
+            continue;
+          }
+          throw Object.assign(new Error("The AI model returned an empty response."), {
+            __empty: true,
+          });
+        }
+
+        if (json) {
+          try {
+            return { data: parseJsonLoose(text), model };
+          } catch (parseErr) {
+            // Truncated JSON usually means the token budget ran out mid-object.
+            // Give the model a bigger budget once before giving up.
+            if (choice?.finish_reason === "length" && attempt < maxRetries) {
+              budget = Math.min(budget * 2, 32_768);
+              attempt++;
+              attempts.push({
+                model,
+                status: "malformed",
+                message: "response was truncated before valid JSON",
+              });
+              continue;
+            }
+            parseErr.__malformed = true;
+            throw parseErr;
+          }
+        }
+        return { data: text, model };
+      } catch (err) {
+        lastError = err;
+        const status = errStatus(err);
+        attempts.push({
+          model,
+          status: status || "—",
+          message: err?.message || String(err),
+        });
+
+        if (!isRetryable(err)) {
+          // Non-retryable (auth failure, malformed request, user abort…):
+          // surface immediately.
+          throw err;
+        }
+
+        // Transient failure: retry the same model a couple of times, then
+        // fall through to the next model in the chain.
+        if (attempt < maxRetries && Date.now() < deadline) {
+          const delay = Math.min(
+            RETRY_BASE_DELAY_MS * Math.pow(2, attempt),
+            RETRY_MAX_DELAY_MS
+          );
+          console.warn(
+            `[ai] model "${model}" failed (${status || err?.message || "error"}), retrying in ${delay}ms…`
+          );
+          await sleep(delay);
+          attempt++;
+          continue;
+        }
+
         console.warn(
           `[ai] model "${model}" failed (${status || err?.message || "error"}), trying next…`
         );
-        continue;
+        break; // → next model
       }
-
-      // Non-retryable: surface immediately (e.g. auth failure, bad request body).
-      throw err;
     }
+
+    if (deadlineHit) break;
   }
 
-  // All models failed. Throw a single, helpful error that lists what was tried.
-  const summary = attempts
-    .map((a) => `${a.model} (${a.status})`)
-    .join(", ");
+  // Every model failed. Throw a single, helpful error that lists what was
+  // tried and why.
+  const summary = attempts.map((a) => `${a.model} (${a.status})`).join(", ");
+  const friendly = describeError(lastError);
   const err = new Error(
-    `All AI models failed. Tried: ${summary}. Last error: ${lastError?.message || "unknown"}`
+    deadlineHit
+      ? `The AI request exceeded the ${Math.round(
+          envInt("AI_DEADLINE_MS", DEFAULT_DEADLINE_MS) / 1000
+        )}s time budget. Tried: ${summary}.`
+      : `All AI models failed. Tried: ${summary}. Last error: ${lastError?.message || "unknown"}`
   );
   err.attempts = attempts;
   err.lastError = lastError;
+  err.friendly = friendly;
   throw err;
 }
 
