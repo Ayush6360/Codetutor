@@ -4,6 +4,7 @@ import {
   getAvailableModels,
   getModelCooldowns,
   getEndpointCooldowns,
+  getEndpointStatus,
   resolveModelChain,
   describeError,
   primaryBaseUrl,
@@ -35,6 +36,7 @@ router.get("/models", async (_req, res) => {
     fallback: fallback ? providerHost(fallback) : null,
     cooldowns: getModelCooldowns(primary),
     unreachable: getEndpointCooldowns(),
+    status: getEndpointStatus(),
   });
 });
 

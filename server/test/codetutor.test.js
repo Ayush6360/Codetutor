@@ -902,3 +902,62 @@ describe("endpoint fallback", () => {
     assert.ok(elapsed < 3000, `took ${elapsed}ms — the dead endpoint was retried`);
   });
 });
+
+// ── The key does not belong to the endpoint ──────────────────────────────────
+
+describe("invalid API key detection", () => {
+  let mock;
+  let server;
+
+  before(async () => {
+    // Answers /models with the provider's own "invalid key" error.
+    mock = createServer((req, res) => {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            error: {
+              code: 400,
+              message: "Please pass a valid API key",
+              status: "INVALID_ARGUMENT",
+            },
+          },
+        ])
+      );
+    });
+    await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+    const port = mock.address().port;
+
+    server = startServer({
+      AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      AI_FALLBACK_BASE_URL: "none",
+      AI_TIMEOUT_MS: "2000",
+      AI_DEADLINE_MS: "6000",
+    });
+    const up = await waitForServer();
+    assert.equal(up, true, "server did not start");
+  });
+
+  after(() => {
+    if (server) server.kill();
+    if (mock) mock.close();
+  });
+
+  test("the provider's own explanation is captured", async () => {
+    const { status, data } = await api("/api/ai/models");
+    assert.equal(status, 200);
+    const entry = (data.status || []).find((s) => s.reason === "invalid-api-key");
+    assert.ok(entry, `expected an invalid-api-key status, got ${JSON.stringify(data.status)}`);
+    assert.match(entry.detail, /valid API key/i);
+  });
+
+  test("the error names the key problem", async () => {
+    const { status, data } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    assert.ok(status >= 400);
+    assert.match(data.error, /API key/i, data.error);
+  });
+});

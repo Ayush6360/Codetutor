@@ -135,6 +135,33 @@ const modelListCache = new Map(); // baseUrl -> { ids: Set|null, at: number }
 const ENDPOINT_COOLDOWN_MS = 30 * 60 * 1000;
 const endpointCooldown = new Map(); // baseUrl -> { until, reason }
 
+// Why an endpoint is unusable, learned from the model-list probe. The SDK
+// hides the provider's error body, but this request is ours, so we can read
+// it — and "Please pass a valid API key" is the single most useful thing to
+// know when the key and the endpoint do not belong together.
+const endpointStatus = new Map(); // baseUrl -> { reason, detail }
+
+export function getEndpointStatus() {
+  return [...endpointStatus.entries()].map(([baseUrl, s]) => ({
+    provider: providerHost(baseUrl),
+    reason: s.reason,
+    detail: s.detail,
+  }));
+}
+
+// The provider's own words about what went wrong, if it said anything.
+function endpointDetail() {
+  for (const s of endpointStatus.values()) {
+    if (s.detail) return s.detail;
+  }
+  return "";
+}
+
+function noteEndpointStatus(baseUrl, reason, detail) {
+  endpointStatus.set(baseUrl, { reason, detail });
+  endpointCooldown.set(baseUrl, { until: Date.now() + ENDPOINT_COOLDOWN_MS, reason });
+}
+
 function cooldownEndpoint(baseUrl, reason) {
   endpointCooldown.set(baseUrl, { until: Date.now() + ENDPOINT_COOLDOWN_MS, reason });
 }
@@ -174,7 +201,20 @@ async function fetchModelIds(baseUrl) {
       headers: { Authorization: `Bearer ${process.env.AI_API_KEY}` },
       signal: controller.signal,
     });
-    if (!res.ok) throw new Error(`model list returned ${res.status}`);
+    if (!res.ok) {
+      // Read the body ourselves: this is where the provider explains itself.
+      const text = await res.text().catch(() => "");
+      const detail = extractErrorDetail(text);
+      if (/api\s*key|invalid\s*key|permission|unauthorized|forbidden/i.test(detail)) {
+        noteEndpointStatus(baseUrl, "invalid-api-key", detail);
+      } else if (res.status === 404 || res.status === 405) {
+        // The endpoint simply does not implement /models — not a fault.
+        noteEndpointStatus(baseUrl, "no-model-list", `HTTP ${res.status}`);
+      } else {
+        noteEndpointStatus(baseUrl, "error", detail || `HTTP ${res.status}`);
+      }
+      throw new Error(`model list returned ${res.status}`);
+    }
     const data = await res.json();
     const ids = new Set(
       (data?.data || [])
@@ -190,11 +230,29 @@ async function fetchModelIds(baseUrl) {
     modelListCache.set(baseUrl, { ids: null, at: Date.now() });
     // A connection-level failure means the host itself is unreachable.
     if (isNetworkError(err) || isTimeoutError(err)) {
-      cooldownEndpoint(baseUrl, "unreachable");
+      noteEndpointStatus(baseUrl, "unreachable", err?.message || "connection failed");
     }
     return null;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// Pull the human-readable message out of a provider error body. The body is
+// sometimes a JSON array, sometimes an object, sometimes plain text.
+export function extractErrorDetail(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw);
+    const entry = Array.isArray(parsed) ? parsed[0] : parsed;
+    const message =
+      entry?.error?.message || entry?.message || entry?.detail || entry?.error;
+    if (typeof message === "string") return message;
+    if (message && typeof message === "object") return JSON.stringify(message);
+    return raw.slice(0, 300);
+  } catch {
+    return raw.slice(0, 300);
   }
 }
 
@@ -350,6 +408,11 @@ export function isRetryable(err) {
 // A provider-level problem we must surface with an actionable message.
 export function describeError(err, baseUrl) {
   const host = providerHost(baseUrl);
+  const known = endpointStatus.get(baseUrl);
+
+  if (known?.reason === "invalid-api-key") {
+    return `The API key was rejected by ${host} (${known.detail}). AI_API_KEY must be a key for AI_BASE_URL — a key for one provider is not valid for another.`;
+  }
   if (isAuthError(err)) {
     return `The AI provider at ${host} rejected the API key (401/403). Check the AI_API_KEY environment variable.`;
   }
@@ -365,6 +428,9 @@ export function describeError(err, baseUrl) {
   }
   if (status === 404) {
     return `The configured AI model was not found (404) at ${host}. Check the AI_MODELS environment variable.`;
+  }
+  if (status === 400) {
+    return `The AI provider at ${host} rejected the request (400). If the API key is not valid for this endpoint, the provider answers "Please pass a valid API key" — check that AI_API_KEY belongs to AI_BASE_URL.`;
   }
   return null;
 }
@@ -713,8 +779,11 @@ export async function chat(
   let primaryError;
   if (isEndpointCoolingDown(primary)) {
     // The host was unreachable recently — do not pay the timeout again.
+    const known = endpointStatus.get(primary);
     primaryError = new Error(
-      `The endpoint ${providerHost(primary)} was unreachable recently and was skipped.`
+      `The endpoint ${providerHost(primary)} was unusable recently and was skipped${
+        known?.detail ? ` (${known.detail})` : ""
+      }.`
     );
   } else {
     try {
@@ -731,6 +800,27 @@ export async function chat(
   }
 
   if (!fallback) throw primaryError;
+
+  // The fallback endpoint may be known-bad too (the same key is used for
+  // both, so an invalid key fails on both). Trying it again would only
+  // produce the same error.
+  if (isEndpointCoolingDown(fallback)) {
+    const known = endpointStatus.get(fallback);
+    const err = new Error(
+      `The AI provider failed. ${providerHost(primary)}: ${primaryError.message}. ${providerHost(fallback)}: ${
+        known?.detail || "the endpoint is unusable"
+      }.${
+        known?.reason === "invalid-api-key"
+          ? " AI_API_KEY must be a key for AI_BASE_URL."
+          : ""
+      }`
+    );
+    err.friendly =
+      (known?.reason === "invalid-api-key"
+        ? `The API key was rejected by ${providerHost(fallback)}. AI_API_KEY must be a key for AI_BASE_URL — a key for one provider is not valid for another.`
+        : null) || describeError(primaryError, primary);
+    throw err;
+  }
 
   // The configured endpoint could not be reached (or could not answer).
   // Try the fallback before giving up — a dead relay should not take the
@@ -753,7 +843,9 @@ export async function chat(
     if (isUserAbort(fallbackError)) throw fallbackError;
 
     const err = new Error(
-      `The AI provider failed. ${providerHost(primary)}: ${primaryError.message}. ${providerHost(fallback)}: ${fallbackError.message}`
+      `The AI provider failed. ${providerHost(primary)}: ${primaryError.message}. ${providerHost(fallback)}: ${fallbackError.message}.${
+        endpointDetail() ? ` The provider said: ${endpointDetail()}.` : ""
+      }`
     );
     err.attempts = [
       ...(primaryError.attempts || []),
