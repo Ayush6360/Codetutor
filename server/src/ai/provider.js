@@ -250,6 +250,14 @@ function clearCooldowns() {
   modelCooldown.clear();
 }
 
+// The last model that actually answered. When the provider is in a bad state
+// we probe this one first — it is the model most likely to come back.
+let lastSuccessfulModel = null;
+
+function noteSuccess(model) {
+  lastSuccessfulModel = model;
+}
+
 // Exposed for diagnostics and tests.
 export function getModelCooldowns() {
   return [...modelCooldown.entries()].map(([model, e]) => ({
@@ -342,7 +350,11 @@ export async function chat(
   // instead of walking the whole chain and burning the whole deadline.
   const available = chain.filter((m) => !isCoolingDown(m));
   const probeOnly = available.length === 0;
-  const models = probeOnly ? chain.slice(0, 1) : available;
+  const models = probeOnly
+    ? [lastSuccessfulModel && chain.includes(lastSuccessfulModel)
+        ? lastSuccessfulModel
+        : chain[0]]
+    : available;
   if (probeOnly) clearCooldowns();
 
   for (const [modelIndex, model] of models.entries()) {
@@ -395,6 +407,8 @@ export async function chat(
             __empty: true,
           });
         }
+
+        noteSuccess(model);
 
         if (json) {
           try {
