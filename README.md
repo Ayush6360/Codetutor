@@ -84,27 +84,52 @@ from consuming the request, and `AI_DEADLINE_MS` keeps the total inside the
 serverless function cap. A request that exhausts the deadline returns a clear
 message naming the models that were tried — never a bare "Request timed out".
 
-## 🚀 Deploy to Vercel
+## 🚀 Deployment
 
-The repo ships with `vercel.json` and is configured for a single Vercel project
-that serves both the static client and the Express API. Before you deploy, set
-these env vars in **Project Settings → Environment Variables**:
+CodeTutor runs as **two services**, both auto-deployed from pushes to `main`:
 
-| Name | Value |
-|---|---|
-| `AI_API_KEY` | Your Google Gemini API key |
-| `AI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` |
-| `AI_MODEL` (optional) | `gemini-3.5-flash-lite` |
-| `AI_MODELS` (optional) | Comma-separated override of the fallback chain |
-| `AI_TIMEOUT_MS` (optional) | `25000` |
-| `AI_DEADLINE_MS` (optional) | `50000` |
-| `AI_MAX_RETRIES` (optional) | `1` |
-| `AI_RATE_LIMIT_MAX` (optional) | `20` |
-| `GITHUB_TOKEN` (optional) | Personal access token to raise GitHub rate limits |
+| Piece | Platform | URL |
+|---|---|---|
+| Frontend (static) | Vercel | https://codetutor-jet.vercel.app |
+| Backend (Express API) | Render | https://codetutor-xjx5.onrender.com |
+
+The client is built with `VITE_API_BASE` pointing at the Render backend, so the
+frontend and the API are separate deployments. `vercel.json` at the repo root
+still carries a Vercel function build for the backend, but the live API is the
+one on Render.
+
+Both services redeploy automatically on every push to `main` — Vercel in about
+40 seconds, Render in about 80 (with a brief 502 window while it restarts).
+There is no manual deploy step.
+
+### Environment variables
+
+Set these on **Render** for the backend (and mirror `VITE_API_BASE` on
+**Vercel** for the frontend):
+
+| Name | Where | Value |
+|---|---|---|
+| `AI_API_KEY` | Render | Your Google Gemini API key |
+| `AI_BASE_URL` | Render | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| `AI_MODEL` (optional) | Render | `gemini-3.5-flash-lite` |
+| `AI_MODELS` (optional) | Render | Comma-separated override of the fallback chain |
+| `AI_TIMEOUT_MS` (optional) | Render | `25000` |
+| `AI_DEADLINE_MS` (optional) | Render | `50000` |
+| `AI_MAX_RETRIES` (optional) | Render | `1` |
+| `AI_RATE_LIMIT_MAX` (optional) | Render | `20` |
+| `GITHUB_TOKEN` (optional) | Render | Personal access token to raise GitHub rate limits |
+| `VITE_API_BASE` | Vercel | `https://codetutor-xjx5.onrender.com/api` |
+
+**Important:** the AI provider must be reachable from the server. If
+`AI_BASE_URL` points at a host that does not answer, every AI feature fails
+with a timeout. `GET /api/ai/models` returns the configured provider host and
+the models currently on cooldown, so the live configuration can be checked
+without any credentials.
 
 **Important:** Vercel serverless functions cap at 60s on Pro and 10s on Hobby.
-If you're on Hobby, set `AI_TIMEOUT_MS=4000` and `AI_DEADLINE_MS=9000` so a
-single model attempt can't blow the budget.
+If you move the backend to Vercel, set `AI_TIMEOUT_MS=4000` and
+`AI_DEADLINE_MS=9000` on Hobby so a single model attempt cannot blow the
+budget.
 
 ## 🧪 Run locally
 
