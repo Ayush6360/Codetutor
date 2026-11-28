@@ -150,8 +150,13 @@ export function getEndpointStatus() {
 }
 
 // The provider's own words about what went wrong, if it said anything.
+// The most specific explanation wins: "Please pass a valid API key" is far
+// more useful than "the operation was aborted".
 function endpointDetail() {
-  for (const s of endpointStatus.values()) {
+  const entries = [...endpointStatus.values()];
+  const specific = entries.find((s) => s.reason === "invalid-api-key");
+  if (specific?.detail) return specific.detail;
+  for (const s of entries) {
     if (s.detail) return s.detail;
   }
   return "";
