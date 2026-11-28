@@ -49,12 +49,21 @@ app.use((err, _req, res, _next) => {
 
 // ── Start ────────────────────────────────────────────────────────────────────
 
-app.listen(PORT, () => {
-  const chain = getAvailableModels();
-  console.log(`✅ CodeTutor server running at http://localhost:${PORT}`);
-  console.log(`   Models (in order): ${chain.join(" → ")}`);
-  console.log(`   AI endpoint: ${providerHost()}`);
-  if (!process.env.AI_API_KEY) {
-    console.warn("   ⚠️  AI_API_KEY is not set — AI requests will fail.");
-  }
-});
+// On a serverless platform the runtime imports this file and uses the
+// exported app as the request handler — it must not open a port. Locally we
+// do want a listener, so start one only when this file is run directly.
+export default app;
+
+const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+if (!isServerless) {
+  app.listen(PORT, () => {
+    const chain = getAvailableModels();
+    console.log(`✅ CodeTutor server running at http://localhost:${PORT}`);
+    console.log(`   Models (in order): ${chain.join(" → ")}`);
+    console.log(`   AI endpoint: ${providerHost()}`);
+    if (!process.env.AI_API_KEY) {
+      console.warn("   ⚠️  AI_API_KEY is not set — AI requests will fail.");
+    }
+  });
+}
