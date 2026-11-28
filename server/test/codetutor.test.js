@@ -560,7 +560,11 @@ describe("AI provider failures", () => {
 
   before(async () => {
     // Point the provider at a closed port so every request fails.
-    server = startServer({ AI_BASE_URL: "http://127.0.0.1:9/v1", AI_TIMEOUT_MS: "2000" });
+    server = startServer({
+      AI_BASE_URL: "http://127.0.0.1:9/v1",
+      AI_TIMEOUT_MS: "2000",
+      AI_FALLBACK_BASE_URL: "none",
+    });
     const up = await waitForServer();
     assert.equal(up, true, "server did not start");
   });
@@ -627,6 +631,7 @@ describe("provider fallback when the first model hangs", () => {
       AI_TIMEOUT_MS: "4000",
       AI_DEADLINE_MS: "15000",
       AI_MAX_RETRIES: "1",
+      AI_FALLBACK_BASE_URL: "none",
     });
     const up = await waitForServer();
     assert.equal(up, true, "server did not start");
@@ -685,6 +690,7 @@ describe("provider entirely down", () => {
       AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
       AI_TIMEOUT_MS: "1000",
       AI_DEADLINE_MS: "6000",
+      AI_FALLBACK_BASE_URL: "none",
     });
     const up = await waitForServer();
     assert.equal(up, true, "server did not start");
@@ -720,5 +726,179 @@ describe("provider entirely down", () => {
     assert.ok(status >= 400, `expected an error, got ${status}`);
     // Every model is on cooldown, so the provider is only probed briefly.
     assert.ok(elapsed < 4000, `took ${elapsed}ms — the full budget was spent`);
+  });
+});
+
+// ── Model discovery ──────────────────────────────────────────────────────────
+
+describe("model discovery", () => {
+  let mock;
+  let server;
+
+  before(async () => {
+    // An endpoint that serves exactly two models, and says so.
+    mock = createServer((req, res) => {
+      if (req.method === "GET" && req.url.endsWith("/models")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              { id: "models/gemini-3.5-flash-lite" },
+              { id: "models/gemini-3.5-flash" },
+              { id: "models/text-embedding-004" },
+            ],
+          })
+        );
+        return;
+      }
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        let model = "";
+        try {
+          model = JSON.parse(body).model || "";
+        } catch {
+          /* ignore */
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: "ok from " + model }, finish_reason: "stop" }],
+            model,
+          })
+        );
+      });
+    });
+    await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+    const port = mock.address().port;
+
+    server = startServer({
+      AI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      AI_MODEL: "claude-opus-4-8",
+      AI_FALLBACK_BASE_URL: "none",
+      AI_RATE_LIMIT_MAX: "200",
+    });
+    const up = await waitForServer();
+    assert.equal(up, true, "server did not start");
+  });
+
+  after(() => {
+    if (server) server.kill();
+    if (mock) mock.close();
+  });
+
+  test("a model the endpoint does not serve is dropped from the chain", async () => {
+    const { status, data } = await api("/api/ai/models");
+    assert.equal(status, 200);
+    // The configured chain still lists it…
+    assert.ok(data.models.includes("claude-opus-4-8"));
+    // …but the resolved chain — the one actually used — does not.
+    assert.ok(
+      !data.resolved.includes("claude-opus-4-8"),
+      `resolved chain still has it: ${data.resolved.join(", ")}`
+    );
+    assert.ok(data.resolved.includes("gemini-3.5-flash-lite"));
+    assert.ok(data.resolved.includes("gemini-3.5-flash"));
+  });
+
+  test("the request never tries the unsupported model", async () => {
+    const { status, data } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    assert.equal(status, 200, data.error);
+    assert.ok(
+      !data.explanation.includes("claude-opus-4-8"),
+      `answered with the unsupported model: ${data.explanation}`
+    );
+    assert.ok(data.explanation.includes("gemini-3.5-flash-lite"));
+  });
+});
+
+// ── The configured endpoint is dead ──────────────────────────────────────────
+
+describe("endpoint fallback", () => {
+  let mock;
+  let server;
+
+  before(async () => {
+    mock = createServer((req, res) => {
+      if (req.method === "GET" && req.url.endsWith("/models")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: [{ id: "models/gemini-3.5-flash-lite" }] }));
+        return;
+      }
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: "answered by the fallback" }, finish_reason: "stop" }],
+            model: "gemini-3.5-flash-lite",
+          })
+        );
+      });
+    });
+    await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+    const port = mock.address().port;
+
+    // The primary endpoint is a dead port; the fallback is the mock.
+    server = startServer({
+      AI_BASE_URL: "http://127.0.0.1:9/v1",
+      AI_FALLBACK_BASE_URL: `http://127.0.0.1:${port}/v1`,
+      AI_TIMEOUT_MS: "2000",
+      AI_DEADLINE_MS: "8000",
+      AI_FALLBACK_DEADLINE_MS: "15000",
+      AI_RATE_LIMIT_MAX: "200",
+    });
+    const up = await waitForServer();
+    assert.equal(up, true, "server did not start");
+  });
+
+  after(() => {
+    if (server) server.kill();
+    if (mock) mock.close();
+  });
+
+  test("a dead primary endpoint falls back to the working one", async () => {
+    const { status, data } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    assert.equal(status, 200, `expected the fallback to answer: ${data.error}`);
+    assert.ok(data.explanation.includes("answered by the fallback"), data.explanation);
+  });
+
+  test("the models endpoint reports both endpoints", async () => {
+    const { status, data } = await api("/api/ai/models");
+    assert.equal(status, 200);
+    assert.ok(data.provider, "expected the primary provider host");
+    assert.ok(data.fallback, "expected a fallback provider host");
+    assert.notEqual(data.provider, data.fallback);
+  });
+
+  test("the dead endpoint is skipped on later requests", async () => {
+    // The primary host is a dead port, so it should be marked unreachable and
+    // skipped entirely instead of paying the timeout on every request.
+    const { status, data } = await api("/api/ai/models");
+    assert.equal(status, 200);
+    assert.ok(
+      Array.isArray(data.unreachable) && data.unreachable.length > 0,
+      "expected the dead endpoint to be marked unreachable"
+    );
+
+    const started = Date.now();
+    const { status: s2 } = await postJson("/api/ai/explain", {
+      repo: REPO,
+      path: "a.js",
+      code: "const a = 1;",
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(s2, 200);
+    assert.ok(elapsed < 3000, `took ${elapsed}ms — the dead endpoint was retried`);
   });
 });

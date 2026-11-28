@@ -3,7 +3,11 @@ import {
   chat,
   getAvailableModels,
   getModelCooldowns,
+  getEndpointCooldowns,
+  resolveModelChain,
   describeError,
+  primaryBaseUrl,
+  fallbackBaseUrl,
   providerHost,
 } from "../ai/provider.js";
 import { saveAnalysis, saveQuizResult } from "../db/database.js";
@@ -13,12 +17,24 @@ const router = Router();
 
 // ── GET /api/ai/models ───────────────────────────────────────────────────────
 // Lists the configured model chain so the client can show it, together with
-// the provider host (never the key) and any models currently on cooldown.
-router.get("/models", (_req, res) => {
+// the provider host (never the key), the models the endpoint actually serves,
+// and any models currently on cooldown.
+router.get("/models", async (_req, res) => {
+  const primary = primaryBaseUrl();
+  const fallback = fallbackBaseUrl();
+  let resolved = [];
+  try {
+    resolved = await resolveModelChain(primary);
+  } catch {
+    resolved = getAvailableModels();
+  }
   res.json({
     models: getAvailableModels(),
-    provider: providerHost(),
-    cooldowns: getModelCooldowns(),
+    resolved,
+    provider: providerHost(primary),
+    fallback: fallback ? providerHost(fallback) : null,
+    cooldowns: getModelCooldowns(primary),
+    unreachable: getEndpointCooldowns(),
   });
 });
 
@@ -26,7 +42,7 @@ router.get("/models", (_req, res) => {
 function sendAiError(res, err) {
   console.error("AI request error:", err.message);
 
-  const friendly = describeError(err);
+  const friendly = describeError(err, err?.baseUrl);
   if (friendly) {
     return res.status(502).json({ error: friendly, detail: err.message });
   }

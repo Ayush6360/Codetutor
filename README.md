@@ -84,6 +84,26 @@ from consuming the request, and `AI_DEADLINE_MS` keeps the total inside the
 serverless function cap. A request that exhausts the deadline returns a clear
 message naming the models that were tried — never a bare "Request timed out".
 
+### Endpoint discovery and fallback
+
+Two safeguards keep a misconfigured provider from taking the app down:
+
+- **Model discovery.** The server asks the endpoint which models it actually
+  serves (`GET {AI_BASE_URL}/models`) and drops any configured model the
+  endpoint does not have — so `AI_MODEL=claude-opus-4-8` against a Google
+  endpoint is skipped rather than timing out. The list is cached for 10
+  minutes.
+- **Endpoint fallback.** If the configured endpoint cannot be reached at all,
+  the request is retried against `AI_FALLBACK_BASE_URL` (Google by default).
+  An unreachable host is marked for 30 minutes and skipped entirely on later
+  requests, so only the first request pays for discovering it is down.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AI_FALLBACK_BASE_URL` | Google's endpoint | Used when the primary cannot be reached. `none` disables it. |
+| `AI_FALLBACK_DEADLINE_MS` | `25000` | Budget for the fallback endpoint |
+| `AI_UNDISCOVERED_DEADLINE_MS` | `8000` | Budget for an endpoint that could not list its models |
+
 ## 🚀 Deployment
 
 CodeTutor runs as **two services**, both auto-deployed from pushes to `main`:

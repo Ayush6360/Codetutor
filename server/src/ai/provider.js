@@ -19,11 +19,20 @@ const DEFAULT_MODELS = [
   "gemini-3.8-flash",          // newest flash
 ];
 
+// Google's OpenAI-compatible endpoint. Used as the default, and as the
+// fallback when the configured endpoint turns out to be unreachable.
+const DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai";
+
 // A single attempt against a single model.
 const DEFAULT_TIMEOUT_MS = 25_000;
 // Total budget for the whole chain — keeps us inside the serverless
 // function cap instead of letting the request hang until the platform kills it.
 const DEFAULT_DEADLINE_MS = 50_000;
+// Budget for the fallback endpoint, once the primary has failed.
+const DEFAULT_FALLBACK_DEADLINE_MS = 25_000;
+// Budget for an endpoint that could not even list its models — it is either
+// unreachable or not a chat endpoint, so it is abandoned quickly.
+const DEFAULT_UNDISCOVERED_DEADLINE_MS = 8_000;
 // Extra attempts per model, for transient failures only.
 const DEFAULT_MAX_RETRIES = 1;
 // Output token budget per request.
@@ -33,6 +42,12 @@ const RETRY_BASE_DELAY_MS = 400;
 const RETRY_MAX_DELAY_MS = 2_000;
 // How long to probe a provider that is already known to be failing.
 const PROBE_TIMEOUT_MS = 5_000;
+// How long to wait for the provider's model list.
+const MODEL_LIST_TIMEOUT_MS = 5_000;
+// How long a model list stays valid.
+const MODEL_LIST_TTL_MS = 10 * 60 * 1000;
+// How long we remember that the model list could not be fetched.
+const MODEL_LIST_FAILURE_TTL_MS = 5 * 60 * 1000;
 
 function envInt(name, fallback, { allowZero = false } = {}) {
   const raw = process.env[name];
@@ -68,6 +83,168 @@ export function getModelChain() {
     }
   }
   return out;
+}
+
+// ── Endpoints ────────────────────────────────────────────────────────────────
+
+function normalizeBaseUrl(url) {
+  return String(url || "").trim().replace(/\/+$/, "");
+}
+
+export function primaryBaseUrl() {
+  return normalizeBaseUrl(process.env.AI_BASE_URL || DEFAULT_BASE_URL);
+}
+
+// The endpoint to try when the primary one is unreachable. Defaults to
+// Google's endpoint, because a misconfigured relay is the single most common
+// reason for every model to time out. Set AI_FALLBACK_BASE_URL=none to
+// disable it.
+export function fallbackBaseUrl() {
+  const raw = process.env.AI_FALLBACK_BASE_URL;
+  if (raw !== undefined) {
+    const value = raw.trim();
+    if (!value || value.toLowerCase() === "none" || value.toLowerCase() === "off") {
+      return null;
+    }
+    return normalizeBaseUrl(value);
+  }
+  const primary = primaryBaseUrl();
+  return primary === DEFAULT_BASE_URL ? null : DEFAULT_BASE_URL;
+}
+
+export function providerHost(baseUrl) {
+  try {
+    return new URL(baseUrl || primaryBaseUrl()).host;
+  } catch {
+    return "(invalid base URL)";
+  }
+}
+
+// ── Model discovery ──────────────────────────────────────────────────────────
+// The configured chain may name models the endpoint does not serve — e.g.
+// AI_MODEL=claude-opus-4-8 against a Google endpoint. Asking the endpoint
+// which models it actually has lets us drop those instead of discovering it
+// the slow way, one timeout at a time.
+const modelListCache = new Map(); // baseUrl -> { ids: Set|null, at: number }
+
+// ── Endpoint cooldown ────────────────────────────────────────────────────────
+// A model can be busy while a host can be *gone*. When the provider will not
+// even list its models, the host itself is unreachable — and an unreachable
+// host does not come back in a minute. Cooling the endpoint down means later
+// requests skip it entirely instead of paying the timeout again.
+const ENDPOINT_COOLDOWN_MS = 30 * 60 * 1000;
+const endpointCooldown = new Map(); // baseUrl -> { until, reason }
+
+function cooldownEndpoint(baseUrl, reason) {
+  endpointCooldown.set(baseUrl, { until: Date.now() + ENDPOINT_COOLDOWN_MS, reason });
+}
+
+export function isEndpointCoolingDown(baseUrl) {
+  const entry = endpointCooldown.get(baseUrl);
+  if (!entry) return false;
+  if (Date.now() >= entry.until) {
+    endpointCooldown.delete(baseUrl);
+    return false;
+  }
+  return true;
+}
+
+export function getEndpointCooldowns() {
+  return [...endpointCooldown.entries()].map(([baseUrl, e]) => ({
+    provider: providerHost(baseUrl),
+    reason: e.reason,
+    until: e.until,
+  }));
+}
+
+async function fetchModelIds(baseUrl) {
+  // A host we already know to be unreachable is not worth probing again.
+  if (isEndpointCoolingDown(baseUrl)) return null;
+
+  const cached = modelListCache.get(baseUrl);
+  if (cached) {
+    const ttl = cached.ids ? MODEL_LIST_TTL_MS : MODEL_LIST_FAILURE_TTL_MS;
+    if (Date.now() - cached.at < ttl) return cached.ids;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), MODEL_LIST_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${process.env.AI_API_KEY}` },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`model list returned ${res.status}`);
+    const data = await res.json();
+    const ids = new Set(
+      (data?.data || [])
+        .map((m) => String(m.id || "").replace(/^models\//, ""))
+        .filter(Boolean)
+    );
+    if (!ids.size) throw new Error("model list was empty");
+    modelListCache.set(baseUrl, { ids, at: Date.now() });
+    return ids;
+  } catch (err) {
+    // Remember the failure too, so a dead provider is not re-probed for a
+    // model list on every single request.
+    modelListCache.set(baseUrl, { ids: null, at: Date.now() });
+    // A connection-level failure means the host itself is unreachable.
+    if (isNetworkError(err) || isTimeoutError(err)) {
+      cooldownEndpoint(baseUrl, "unreachable");
+    }
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Models that are not general chat models — they cannot answer a prompt.
+const NON_CHAT_MODEL =
+  /(embedding|tts|transcribe|live|realtime|robotics|clip|lyria|aegis|aqa|genie|deep-research|antigravity|omni|nano-banana|image)/i;
+
+function isChatModel(id) {
+  return !NON_CHAT_MODEL.test(id);
+}
+
+// Prefer fast "flash" models, then the stable ones, then the previews.
+function compareModelPreference(a, b) {
+  const score = (m) => {
+    let s = 0;
+    if (/flash/i.test(m)) s -= 2;
+    if (/latest/i.test(m)) s -= 1;
+    if (/pro/i.test(m)) s += 1;
+    if (/preview/i.test(m)) s += 3;
+    return s;
+  };
+  return score(a) - score(b) || a.localeCompare(b);
+}
+
+// The chain actually used against a given endpoint: the configured models,
+// minus any the endpoint does not serve. If the endpoint serves none of them,
+// a chain is built from what it does serve.
+//
+// `discovered` is false when the endpoint could not be asked for its model
+// list — it may be unreachable, or it may simply not implement /models. In
+// that case the caller treats the endpoint with suspicion and gives it a
+// much shorter budget.
+export async function resolveModelChain(baseUrl) {
+  const { chain } = await resolveChainInfo(baseUrl);
+  return chain;
+}
+
+async function resolveChainInfo(baseUrl) {
+  const configured = getModelChain();
+  const ids = await fetchModelIds(baseUrl);
+  if (!ids || !ids.size) return { chain: configured, discovered: false };
+
+  const supported = configured.filter((m) => ids.has(m));
+  if (supported.length) return { chain: supported, discovered: true };
+
+  const derived = [...ids].filter(isChatModel).sort(compareModelPreference);
+  return {
+    chain: derived.length ? derived : configured,
+    discovered: true,
+  };
 }
 
 // ── Error classification ─────────────────────────────────────────────────────
@@ -171,42 +348,31 @@ export function isRetryable(err) {
 }
 
 // A provider-level problem we must surface with an actionable message.
-export function describeError(err) {
+export function describeError(err, baseUrl) {
+  const host = providerHost(baseUrl);
   if (isAuthError(err)) {
-    return `The AI provider rejected the API key (401/403) at ${providerHost()}. Check the AI_API_KEY environment variable.`;
+    return `The AI provider at ${host} rejected the API key (401/403). Check the AI_API_KEY environment variable.`;
   }
   const status = errStatus(err);
   if (status === 429) {
-    return `The AI provider is rate limiting requests (429) at ${providerHost()}. Wait a moment and try again.`;
+    return `The AI provider at ${host} is rate limiting requests (429). Wait a moment and try again.`;
   }
   if (isTimeoutError(err)) {
-    return `The AI provider at ${providerHost()} did not respond in time. The request was cancelled — try again, or check that AI_BASE_URL points at a reachable endpoint.`;
+    return `The AI provider at ${host} did not respond in time. The request was cancelled — try again, or check that AI_BASE_URL points at a reachable endpoint.`;
   }
   if (isNetworkError(err)) {
-    return `Could not reach the AI provider at ${providerHost()} (network error). Check the server's outbound connectivity and AI_BASE_URL.`;
+    return `Could not reach the AI provider at ${host} (network error). Check the server's outbound connectivity and AI_BASE_URL.`;
   }
   if (status === 404) {
-    return `The configured AI model was not found (404) at ${providerHost()}. Check the AI_MODELS environment variable.`;
+    return `The configured AI model was not found (404) at ${host}. Check the AI_MODELS environment variable.`;
   }
   return null;
 }
 
-// The host of the configured provider — safe to show (no credentials), and
-// essential when a misconfigured AI_BASE_URL is the cause of a failure.
-export function providerHost() {
-  const base = process.env.AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai";
-  try {
-    return new URL(base).host;
-  } catch {
-    return "(invalid AI_BASE_URL)";
-  }
-}
-
-function makeClient(timeoutMs) {
+function makeClient(timeoutMs, baseUrl) {
   return new OpenAI({
     apiKey: process.env.AI_API_KEY,
-    baseURL:
-      process.env.AI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai",
+    baseURL: baseUrl,
     timeout: timeoutMs,
     // We run our own retry/backoff so that every attempt stays inside the
     // overall deadline. The SDK's default (2 extra retries, exponential
@@ -214,6 +380,8 @@ function makeClient(timeoutMs) {
     maxRetries: 0,
   });
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ── Model cooldown ──────────────────────────────────────────────────────────
 // A model that just failed is very likely to fail again: a 404 means the
@@ -226,19 +394,23 @@ function makeClient(timeoutMs) {
 // stale entry can only ever cost one skipped attempt.
 const COOLDOWN_NOT_FOUND_MS = 60 * 60 * 1000; // an hour
 const COOLDOWN_TRANSIENT_MS = 60 * 1000; // a minute
-const modelCooldown = new Map(); // model -> { until, reason }
+const modelCooldown = new Map(); // "baseUrl|model" -> { until, reason }
 
-function cooldownModel(model, reason) {
-  const ms =
-    reason === "not-found" ? COOLDOWN_NOT_FOUND_MS : COOLDOWN_TRANSIENT_MS;
-  modelCooldown.set(model, { until: Date.now() + ms, reason });
+function cooldownKey(baseUrl, model) {
+  return `${baseUrl}|${model}`;
 }
 
-function isCoolingDown(model) {
-  const entry = modelCooldown.get(model);
+function cooldownModel(baseUrl, model, reason) {
+  const ms =
+    reason === "not-found" ? COOLDOWN_NOT_FOUND_MS : COOLDOWN_TRANSIENT_MS;
+  modelCooldown.set(cooldownKey(baseUrl, model), { until: Date.now() + ms, reason });
+}
+
+function isCoolingDown(baseUrl, model) {
+  const entry = modelCooldown.get(cooldownKey(baseUrl, model));
   if (!entry) return false;
   if (Date.now() >= entry.until) {
-    modelCooldown.delete(model);
+    modelCooldown.delete(cooldownKey(baseUrl, model));
     return false;
   }
   return true;
@@ -246,28 +418,31 @@ function isCoolingDown(model) {
 
 // Forget everything we know about a model — used when a request would
 // otherwise have nothing left to try.
-function clearCooldowns() {
-  modelCooldown.clear();
-}
-
-// The last model that actually answered. When the provider is in a bad state
-// we probe this one first — it is the model most likely to come back.
-let lastSuccessfulModel = null;
-
-function noteSuccess(model) {
-  lastSuccessfulModel = model;
+function clearCooldowns(baseUrl) {
+  for (const key of [...modelCooldown.keys()]) {
+    if (key.startsWith(`${baseUrl}|`)) modelCooldown.delete(key);
+  }
 }
 
 // Exposed for diagnostics and tests.
-export function getModelCooldowns() {
-  return [...modelCooldown.entries()].map(([model, e]) => ({
-    model,
-    reason: e.reason,
-    until: e.until,
-  }));
+export function getModelCooldowns(baseUrl) {
+  return [...modelCooldown.entries()]
+    .filter(([key]) => !baseUrl || key.startsWith(`${baseUrl}|`))
+    .map(([key, e]) => ({
+      model: key.split("|").slice(1).join("|"),
+      reason: e.reason,
+      until: e.until,
+    }));
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The last model that actually answered, per endpoint. When the provider is
+// in a bad state we probe this one first — it is the model most likely to
+// come back.
+const lastSuccess = new Map(); // baseUrl -> model
+
+function noteSuccess(baseUrl, model) {
+  lastSuccess.set(baseUrl, model);
+}
 
 // ── JSON parsing ─────────────────────────────────────────────────────────────
 // Models wrap JSON in markdown fences, add prose around it, or emit trailing
@@ -314,48 +489,43 @@ export function parseJsonLoose(text) {
   throw err;
 }
 
-// ── Public API ───────────────────────────────────────────────────────────────
-// `chat()` tries each model in the chain until one succeeds.
-// Returns { data, model } on success, where `model` is the name of the model
-// that actually answered.
-export async function chat(
-  messages,
-  { json = false, maxTokens, temperature } = {}
-) {
-  const chain = getModelChain();
-  const deadline = Date.now() + envInt("AI_DEADLINE_MS", DEFAULT_DEADLINE_MS);
+// ── Running one chain against one endpoint ───────────────────────────────────
+
+async function runChain(baseUrl, messages, options) {
+  const { json, maxTokens, temperature, deadlineMs } = options;
   const perAttempt = envInt("AI_TIMEOUT_MS", DEFAULT_TIMEOUT_MS);
   const maxRetries = envInt("AI_MAX_RETRIES", DEFAULT_MAX_RETRIES, { allowZero: true });
   const tokenBudget = maxTokens || envInt("AI_MAX_TOKENS", DEFAULT_MAX_TOKENS);
-
-  if (json) {
-    const last = messages[messages.length - 1];
-    messages = [
-      ...messages.slice(0, -1),
-      {
-        ...last,
-        content:
-          last.content +
-          "\n\nCRITICAL: You must respond with valid JSON only. No markdown fences, no backticks, no explanation. Just the raw JSON object starting with { and ending with }.",
-      },
-    ];
-  }
 
   const attempts = [];
   let lastError;
   let deadlineHit = false;
 
+  // Ask the endpoint which models it serves and drop the ones it does not.
+  // This happens before the clock starts: it has its own short timeout, and
+  // it is cached, so it must not eat into the request's own budget.
+  const { chain, discovered } = await resolveChainInfo(baseUrl);
+
+  // An endpoint that could not even list its models is either unreachable or
+  // not a chat endpoint at all. Give it a much shorter budget than a
+  // well-behaved one, so a dead relay is abandoned quickly instead of
+  // consuming the whole request.
+  const budget = discovered
+    ? deadlineMs
+    : Math.min(deadlineMs, envInt("AI_UNDISCOVERED_DEADLINE_MS", DEFAULT_UNDISCOVERED_DEADLINE_MS));
+
+  const deadline = Date.now() + budget;
+
   // Skip models that recently failed. If every model is on cooldown the
   // provider is clearly in a bad state, so probe just one of them briefly
   // instead of walking the whole chain and burning the whole deadline.
-  const available = chain.filter((m) => !isCoolingDown(m));
+  const available = chain.filter((m) => !isCoolingDown(baseUrl, m));
   const probeOnly = available.length === 0;
+  const last = lastSuccess.get(baseUrl);
   const models = probeOnly
-    ? [lastSuccessfulModel && chain.includes(lastSuccessfulModel)
-        ? lastSuccessfulModel
-        : chain[0]]
+    ? [last && chain.includes(last) ? last : chain[0]]
     : available;
-  if (probeOnly) clearCooldowns();
+  if (probeOnly) clearCooldowns(baseUrl);
 
   for (const [modelIndex, model] of models.entries()) {
     let attempt = 0;
@@ -369,19 +539,21 @@ export async function chat(
         break;
       }
 
-      // Never let a single attempt outlive the overall deadline. When other
-      // models are still to be tried, cap the attempt further so one hung
-      // model cannot consume the whole budget.
-      let timeout = Math.max(1_000, Math.min(perAttempt, remaining));
+      // Never let a single attempt outlive the overall deadline, and never
+      // give an attempt more than AI_TIMEOUT_MS. When other models are still
+      // to be tried, cap the attempt further so one hung model cannot
+      // consume the whole budget.
+      const floor = Math.max(500, Math.min(1_000, perAttempt));
+      let timeout = Math.max(floor, Math.min(perAttempt, remaining));
       if (modelsLeft > 1) {
-        timeout = Math.max(2_000, Math.min(timeout, Math.floor(remaining * 0.7)));
+        timeout = Math.max(floor, Math.min(timeout, Math.floor(remaining * 0.7)));
       }
       // Probe mode: the provider is already known to be in a bad state, so
       // check it quickly rather than spending the whole budget on it.
       if (probeOnly) {
         timeout = Math.max(1_000, Math.min(timeout, PROBE_TIMEOUT_MS));
       }
-      const client = makeClient(timeout);
+      const client = makeClient(timeout, baseUrl);
 
       try {
         const completion = await client.chat.completions.create({
@@ -408,7 +580,7 @@ export async function chat(
           });
         }
 
-        noteSuccess(model);
+        noteSuccess(baseUrl, model);
 
         if (json) {
           try {
@@ -441,11 +613,11 @@ export async function chat(
         });
 
         // Remember why this model failed so the next request can skip it.
-        if (status === 404) cooldownModel(model, "not-found");
+        if (status === 404) cooldownModel(baseUrl, model, "not-found");
         else if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
-          cooldownModel(model, "transient");
+          cooldownModel(baseUrl, model, "transient");
         } else if (isTimeoutError(err)) {
-          cooldownModel(model, "transient");
+          cooldownModel(baseUrl, model, "transient");
         }
 
         if (!isRetryable(err)) {
@@ -458,9 +630,7 @@ export async function chat(
         // and a model that is hanging is unlikely to answer on a second
         // try. Move straight on to the next model instead.
         if (isTimeoutError(err)) {
-          console.warn(
-            `[ai] model "${model}" timed out, trying next…`
-          );
+          console.warn(`[ai] model "${model}" timed out at ${providerHost(baseUrl)}, trying next…`);
           break; // → next model
         }
 
@@ -496,24 +666,106 @@ export async function chat(
   const skippedNote = skipped.length
     ? ` Skipped (recently failed): ${skipped.join(", ")}.`
     : "";
-  const friendly = describeError(lastError);
+  const friendly = describeError(lastError, baseUrl);
   const err = new Error(
     probeOnly
-      ? `The AI provider at ${providerHost()} is not responding right now — it failed on every model just before this request, so it was only probed briefly. Tried: ${summary}.${skippedNote} Last error: ${
+      ? `The AI provider at ${providerHost(baseUrl)} is not responding right now — it failed on every model just before this request, so it was only probed briefly. Tried: ${summary}.${skippedNote} Last error: ${
           lastError?.message || "unknown"
         }`
       : deadlineHit
-      ? `The AI request exceeded the ${Math.round(
-          envInt("AI_DEADLINE_MS", DEFAULT_DEADLINE_MS) / 1000
-        )}s time budget at ${providerHost()}. Tried: ${summary}.${skippedNote}`
-      : `All AI models failed at ${providerHost()}. Tried: ${summary}.${skippedNote} Last error: ${
+      ? `The AI request exceeded the ${Math.round(budget / 1000)}s time budget at ${providerHost(baseUrl)}. Tried: ${summary}.${skippedNote}`
+      : `All AI models failed at ${providerHost(baseUrl)}. Tried: ${summary}.${skippedNote} Last error: ${
           lastError?.message || "unknown"
         }`
   );
   err.attempts = attempts;
   err.lastError = lastError;
   err.friendly = friendly;
+  err.baseUrl = baseUrl;
   throw err;
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+// `chat()` tries the configured endpoint, then the fallback endpoint if the
+// first one could not be reached at all.
+// Returns { data, model } on success, where `model` is the name of the model
+// that actually answered.
+export async function chat(
+  messages,
+  { json = false, maxTokens, temperature } = {}
+) {
+  if (json) {
+    const last = messages[messages.length - 1];
+    messages = [
+      ...messages.slice(0, -1),
+      {
+        ...last,
+        content:
+          last.content +
+          "\n\nCRITICAL: You must respond with valid JSON only. No markdown fences, no backticks, no explanation. Just the raw JSON object starting with { and ending with }.",
+      },
+    ];
+  }
+
+  const primary = primaryBaseUrl();
+  const fallback = fallbackBaseUrl();
+
+  let primaryError;
+  if (isEndpointCoolingDown(primary)) {
+    // The host was unreachable recently — do not pay the timeout again.
+    primaryError = new Error(
+      `The endpoint ${providerHost(primary)} was unreachable recently and was skipped.`
+    );
+  } else {
+    try {
+      return await runChain(primary, messages, {
+        json,
+        maxTokens,
+        temperature,
+        deadlineMs: envInt("AI_DEADLINE_MS", DEFAULT_DEADLINE_MS),
+      });
+    } catch (err) {
+      primaryError = err;
+      if (isUserAbort(err)) throw err;
+    }
+  }
+
+  if (!fallback) throw primaryError;
+
+  // The configured endpoint could not be reached (or could not answer).
+  // Try the fallback before giving up — a dead relay should not take the
+  // whole application down.
+  console.warn(
+    `[ai] endpoint ${providerHost(primary)} failed (${primaryError.message}); trying fallback ${providerHost(fallback)}`
+  );
+
+  try {
+    return await runChain(fallback, messages, {
+      json,
+      maxTokens,
+      temperature,
+      deadlineMs: envInt(
+        "AI_FALLBACK_DEADLINE_MS",
+        DEFAULT_FALLBACK_DEADLINE_MS
+      ),
+    });
+  } catch (fallbackError) {
+    if (isUserAbort(fallbackError)) throw fallbackError;
+
+    const err = new Error(
+      `The AI provider failed. ${providerHost(primary)}: ${primaryError.message}. ${providerHost(fallback)}: ${fallbackError.message}`
+    );
+    err.attempts = [
+      ...(primaryError.attempts || []),
+      ...(fallbackError.attempts || []),
+    ];
+    err.friendly =
+      describeError(fallbackError, fallback) ||
+      describeError(primaryError, primary);
+    err.primaryError = primaryError;
+    err.fallbackError = fallbackError;
+    throw err;
+  }
 }
 
 // Re-export for clients that want to show the configured chain in their UI.
